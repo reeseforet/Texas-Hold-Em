@@ -2,6 +2,7 @@ import asyncio
 import fcntl
 import os
 import tempfile
+import time
 import json
 import websockets
 from websockets.exceptions import ConnectionClosed
@@ -11,6 +12,8 @@ from pathlib import Path
 
 MY_ID = "groupM-poker-bot"
 MY_NAME = "Group M Poker Bot"
+PAYOUT_POLICY = "corrected-v1"
+ORIGINAL_POLICY = "original-v1"
 
 RANKS = {str(n): n for n in range(2, 10)}
 RANKS.update({"t": 10, "10": 10, "j": 11, "q": 12, "k": 13, "a": 14})
@@ -317,8 +320,28 @@ def choose_action(state, learned=None):
         return choose_threshold(state)
 
 
+def selected_policy():
+    return os.environ.get("POKER_EXPERIMENT") or PAYOUT_POLICY
+
+
 async def session():
-    uri = "ws://localhost:8000/ws"
+    uri = os.environ.get("POKER_URL","ws://localhost:8000/ws")
+    policy_name = selected_policy()
+    payout_mode = policy_name == PAYOUT_POLICY
+    experiment = None if policy_name == ORIGINAL_POLICY else policy_name
+    if experiment:
+        from ev import HandContributions
+        ledger = HandContributions()
+    if experiment and not payout_mode:
+        from focused_policy import ADVANCED_POLICIES as POLICIES, counters, decide
+        policy = POLICIES[experiment]
+        seed = int(os.environ.get("POKER_DECISION_SEED","391000"))
+        stats = counters()
+        fully_observed_hand = None
+    if payout_mode:
+        from v1_payout import conservative_action, evaluate
+        scope = None
+        observed_street = False
 
     async with websockets.connect(uri) as websocket:
         print("Connected to the poker server!")
@@ -339,13 +362,18 @@ async def session():
         try:
             from live_model import LearnedV1
             learned = LearnedV1()
-            print(f"Policy: Learned V1 | player={MY_ID} | pid={os.getpid()} | model={learned.model_digest}")
+            if experiment and not payout_mode and policy.response is not None:
+                from response_models import Beliefs
+                learned.behavior_beliefs = Beliefs()
+            print(f"Policy: {policy_name} | player={MY_ID} | pid={os.getpid()} | model={learned.model_digest}")
         except (OSError, ValueError, KeyError) as error:
             learned = None
-            print("Learned V1 unavailable, using Adaptive:", error)
+            fallback = "check-or-fold" if payout_mode else "Adaptive"
+            print(f"Learned V1 unavailable, using {fallback}:", error)
 
         while True:
             message = await websocket.recv()
+            received_at = time.perf_counter()
             data = json.loads(message)
 
             if data["type"] == "state":
@@ -354,6 +382,21 @@ async def session():
                 note_action(state)
                 if learned is not None:
                     learned.observe(state, MY_ID)
+                if payout_mode:
+                    state["contributions"] = ledger.observe(state)
+                    new_scope = (state["hand_number"], state["phase"])
+                    if new_scope != scope:
+                        observed_street = ((state.get("last_action") or {}).get("type") == "deal"
+                                           or scope is not None and scope[0] == new_scope[0])
+                        scope = new_scope
+                elif experiment:
+                    state.pop("acted_at",None)
+                    state["contributions"] = ledger.observe(state)
+                    if state["phase"] == "PREFLOP" and (state.get("last_action") or {}).get("type") == "deal":
+                        fully_observed_hand = state["hand_number"]
+                    if learned is not None and state["hand_number"] == fully_observed_hand:
+                        state["acted_at"] = {pid: wager for (phase,pid), wager in learned.acted.items()
+                                             if phase == state["phase"]}
                 print("Game phase:", state["phase"])
                 print("Pot:", state["pot"])
                 print("Current turn:", state["current_turn"])
@@ -373,7 +416,26 @@ async def session():
                     if marker == last_decision:
                         continue
                     last_decision = marker
-                    action, amount = choose_action(state, learned)
+                    if payout_mode:
+                        try:
+                            (action, amount), info, reason = evaluate(
+                                state, learned, MY_ID, deadline=received_at+12,
+                                can_raise=observed_street and learned is not None and learned.can_raise(state, MY_ID),
+                            )
+                        except Exception as error:
+                            action, amount = conservative_action(state, MY_ID)
+                            info, reason = None, "decision-error"
+                            print("Corrected V1 decision error:", error)
+                        if info is not None:
+                            from betting_test import describe
+                            print("Decision:", json.dumps(describe(state, MY_ID, learned, info, action, amount)))
+                    elif experiment and learned is not None:
+                        action, amount = decide(
+                            policy,state,MY_ID,learned,seed,stats,deadline=received_at+1.25,
+                            may_raise="acted_at" in state and learned.can_raise(state, MY_ID),
+                        )
+                    else:
+                        action, amount = choose_action(state, learned)
                     action_message = {
                         "type": "action",
                         "action": action,
@@ -382,6 +444,16 @@ async def session():
                     last_sent = action
                     await websocket.send(json.dumps(action_message))
                     print("Action sent:", action)
+                    if payout_mode:
+                        print("Timing:", json.dumps(dict(policy=experiment, hand=state["hand_number"],
+                              street=state["phase"], action=action, amount=amount,
+                              milliseconds=round(1000*(time.perf_counter()-received_at),2),
+                              accounting=info["accounting"] if info else "check-or-fold",
+                              trials=info["trials"] if info else 0, fallback=reason)))
+                    elif experiment:
+                        print("Timing:", json.dumps(dict(policy=experiment, hand=state["hand_number"],
+                              street=state["phase"], action=action, amount=amount,
+                              milliseconds=round(1000*(time.perf_counter()-received_at),2), **stats)))
 
 
                 else:
@@ -407,6 +479,11 @@ async def session():
 
 
 async def main():
+    policy_name = selected_policy()
+    if policy_name not in (PAYOUT_POLICY, ORIGINAL_POLICY):
+        from focused_policy import ADVANCED_POLICIES as POLICIES
+        if policy_name not in POLICIES:
+            raise SystemExit(f"Unknown experimental policy: {policy_name}")
     while True:
         try:
             await session()

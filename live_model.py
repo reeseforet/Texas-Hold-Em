@@ -61,6 +61,11 @@ class LearnedV1:
         choice = ACTIONS.index(tag)
         if player != hero_id:
             self._update(prior, player, choice)
+            if (observer := getattr(self,"behavior_beliefs",None)) is not None:
+                seat = next(p for p in prior["players"] if p["id"]==player)
+                price = max(0,current-seat["bet"])
+                observer.observe(player,"raise" if tag=="bet" else tag,
+                                 bool(price),price/max(1,prior["pot"]))
         self.acted[prior["phase"],player] = action.get("target", current)
         self.seen[player][0] += int(tag in ("bet","raise"))
         self.seen[player][1] += 1
