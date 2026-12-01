@@ -19,11 +19,13 @@ import math
 import os
 import sys
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apex_core as core  # noqa: E402
+from payouts import ShowdownPayouts  # noqa: E402
 
 try:  # arena base class when running inside the research arena
     from arena.agents.base import Agent  # type: ignore
@@ -236,13 +238,16 @@ class Bot(Agent):
     # overrides for a table of strong bots (client --final); chosen from placement tests (dev_log E57)
     FINAL_MODE = {"openlimp": 0.0, "limp_pct": 0.45}
 
-    def __init__(self, seed: int = 0, samples: int | None = None, **kwargs):
+    def __init__(self, seed: int = 0, samples: int | None = None, *, side_pots=False, **kwargs):
         try:
             super().__init__(seed=seed, **kwargs)
         except TypeError:
             super().__init__()
         self.rng = np.random.default_rng(seed or None)
         self.samples = int(samples or os.environ.get("APEX_SAMPLES", 2000))
+        self.side_pots = side_pots
+        self.payout_decisions = 0
+        self.payout_fallbacks = 0
         self.model = Model()
         self._strength_cache: dict = {}
         self.params = dict(
@@ -873,6 +878,7 @@ class Bot(Agent):
 
     # ------------------------------------------------------------------ postflop
     def _postflop(self, obs, hero, board, hist, live_opps, ranges):
+        payout_deadline = perf_counter() + 0.65
         legal = obs["legal_actions"]
         pot = obs["pot"]
         to_call = obs["to_call"]
@@ -948,7 +954,17 @@ class Bot(Agent):
             # a caller keeps roughly the top (1 - f_each) of their range
             return [self._top_share(r, 1.0 - f_each, strength) for r in opp_r]
 
-        options = []  # (ev, action)
+        options = []
+        exact_inputs = []
+        use_payouts = self.side_pots and obs.get("contributions") is not None and obs["button"] is not None
+        locked = {p["seat"] for p in obs["players"] if p.get("all_in") or p["stack"] == 0}
+
+        def offer(value, action, target, price, folds, scale, sample_ranges, draws, adjustment=0.0):
+            options.append((value, action))
+            if use_payouts:
+                response = [0.0 if seat in locked else f for seat, f in zip(live_opps, folds)]
+                exact_inputs.append((action, target, price, response, scale, sample_ranges, draws, adjustment))
+
         if to_call == 0:
             ev_check = eq * realize * pot
             if P["trap"] and eq > 0.5:
@@ -961,7 +977,8 @@ class Bot(Agent):
                     for s in after:
                         p_none *= 1.0 - min(0.8, self._mp(s).get("aggr"))
                     ev_check += P["trap"] * (1.0 - p_none) * (eq - 0.5) * 0.6 * pot
-            options.append((ev_check, {"type": "check"}))
+            offer(ev_check, {"type": "check"}, my_contrib, obs["current_bet"],
+                  [0.0] * multi, realize, opp_r, n, ev_check - eq * realize * pot)
             if legal.get("bet") or legal.get("raise"):
                 base_fr = (0.25, 0.33, 0.5, 0.66, 0.8, 1.0) if P["fine_sizes"] else (0.33, 0.66, 1.0)
                 if P["gated_mid"] and P["size_model"] >= 2 and any(gate_ok(st_) for st_ in sts_):
@@ -974,7 +991,9 @@ class Bot(Agent):
                         real_frac = target / max(1, pot)
                     f_all = fold_prob(real_frac)
                     f_each = f_all ** (1.0 / multi)
-                    eq_c = core.equity(hero, board, calling_ranges(f_each), n=max(400, n // 2), rng=self.rng)
+                    called = calling_ranges(f_each)
+                    draws = max(400, n // 2)
+                    eq_c = core.equity(hero, board, called, n=draws, rng=self.rng)
                     # when called, future streets still play; shrink realisation modestly
                     rc = 1.0 if (river or target >= cap_total) else realize
                     if P["callers_mode"]:
@@ -984,12 +1003,17 @@ class Bot(Agent):
                     else:
                         n_call = min(multi, 2)
                     ev = f_all * pot + (1 - f_all) * (eq_c * rc * (pot + target * (1 + n_call * P["call_mult"])) - target)
+                    adjustment = 0.0
                     # small penalty for getting check-raised off equity (non-river)
                     if not river and eq_c < 0.5:
-                        ev -= P["xr_penalty"] * pot
+                        adjustment -= P["xr_penalty"] * pot
                     if P["bust_pen"] and target >= 0.9 * eff_total and covered:
-                        ev -= P["bust_pen"] * (1 - f_all) * (1 - eq_c) * target
-                    options.append((ev, {"type": "bet", "amount": int(target)}))
+                        adjustment -= P["bust_pen"] * (1 - f_all) * (1 - eq_c) * target
+                    action = {"type": "bet", "amount": int(target)}
+                    actual = self._bet_action(obs, int(target))["amount"]
+                    exact_size = actual / max(1, pot)
+                    offer(ev + adjustment, action, actual, actual, fold_each(exact_size), rc,
+                          called, draws, adjustment)
                     if target >= cap_total:
                         break
         else:
@@ -999,9 +1023,9 @@ class Bot(Agent):
                 if P["post_cheap"] and not river and to_call <= P["post_cheap"] * pot:
                     rc += P["post_cheap_bonus"]
                 ev_call = eq * rc * price_pot - to_call
-                if P["bust_pen"] and to_call >= 0.9 * stack and covered:
-                    ev_call -= P["bust_pen"] * (1 - eq) * to_call
-                options.append((ev_call, {"type": "call"}))
+                adjustment = -P["bust_pen"] * (1 - eq) * to_call if to_call >= 0.9 * stack and covered else 0.0
+                offer(ev_call + adjustment, {"type": "call"}, my_contrib + to_call,
+                      obs["current_bet"], [0.0] * multi, rc, opp_r, n, adjustment)
             options.append((0.0, {"type": "fold"}))
             if legal.get("raise"):
                 cur = obs["current_bet"]
@@ -1012,15 +1036,38 @@ class Bot(Agent):
                     invest = target - my_contrib
                     f_all = fold_prob(target / max(1, pot), self.params["raise_fold_mult"])
                     f_each = f_all ** (1.0 / multi)
-                    eq_c = core.equity(hero, board, calling_ranges(f_each), n=max(400, n // 2), rng=self.rng)
+                    called = calling_ranges(f_each)
+                    draws = max(400, n // 2)
+                    eq_c = core.equity(hero, board, called, n=draws, rng=self.rng)
                     rc = 1.0 if (river or target >= cap_total) else realize
                     final_pot = pot + invest + (target - cur)
                     ev = f_all * pot + (1 - f_all) * (eq_c * rc * final_pot - invest)
-                    if P["bust_pen"] and target >= 0.9 * eff_total and covered:
-                        ev -= P["bust_pen"] * (1 - f_all) * (1 - eq_c) * invest
-                    options.append((ev, {"type": "raise", "amount": int(target)}))
+                    adjustment = (-P["bust_pen"] * (1 - f_all) * (1 - eq_c) * invest
+                                  if target >= 0.9 * eff_total and covered else 0.0)
+                    action = {"type": "raise", "amount": int(target)}
+                    actual = self._bet_action(obs, int(target))["amount"]
+                    exact_size = actual / max(1, pot)
+                    offer(ev + adjustment, action, actual, actual, fold_each(exact_size, P["raise_fold_mult"]),
+                          rc, called, draws, adjustment)
                     if target >= cap_total:
                         break
+        if exact_inputs:
+            payouts = ShowdownPayouts(obs, live_opps)
+            if any(payouts.needs_correction(target, price) for _, target, price, *_ in exact_inputs):
+                corrected = [(0.0, {"type": "fold"})] if to_call else []
+                for action, target, price, folds, scale, sample_ranges, draws, adjustment in exact_inputs:
+                    if action["type"] in AGGR:
+                        mean_fold = math.prod(folds) ** (1 / multi)
+                        sample_ranges = calling_ranges(mean_fold)
+                    estimate = payouts.estimate(hero, board, sample_ranges, target, price, folds,
+                                                scale, draws, self.rng, payout_deadline)
+                    if estimate is None:
+                        self.payout_fallbacks += 1
+                        break
+                    corrected.append((estimate + adjustment, action))
+                else:
+                    self.payout_decisions += 1
+                    options = corrected
         options.sort(key=lambda o: -o[0])
         ev, act = options[0]
         if os.environ.get("APEX_TRACE"):

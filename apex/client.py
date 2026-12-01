@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import websockets  # noqa: E402
 
 from bot import Bot  # noqa: E402
+from payouts import HandContributions  # noqa: E402
 
 SUITS = {"clubs": "c", "diamonds": "d", "hearts": "h", "spades": "s"}
 RANKS = {10: "T", 11: "J", 12: "Q", 13: "K", 14: "A"}
@@ -59,6 +60,10 @@ class Tracker:
         self.street_bet = 0          # current bet on the street, for bet-vs-raise labelling
         self.ended_hands: set = set()
         self.seat_of: dict[str, int] = {}
+        self.ledger = HandContributions()
+        self.contributions = None
+        self.acted_at = {}
+        self.previous_price = 0
 
     def new_hand(self, state):
         self.hand = (state.get("match_number"), state.get("hand_number"))
@@ -67,6 +72,7 @@ class Tracker:
         self.board = []
         self.prev_last = None
         self.street_bet = 0
+        self.acted_at.clear()
         self.seat_of = {p["id"]: i for i, p in enumerate(state["players"])}
         sb, bb = state.get("small_blind_player"), state.get("big_blind_player")
         if sb in self.seat_of:
@@ -83,6 +89,7 @@ class Tracker:
     def absorb(self, state) -> dict | None:
         """Update history. Returns the finished hand's summary when a hand ends."""
         finished = None
+        self.contributions = self.ledger.observe(state)
         key = (state.get("match_number"), state.get("hand_number"))
         phase = state.get("phase")
         la = state.get("last_action")
@@ -120,14 +127,17 @@ class Tracker:
                     ev["action"] = t
                     ev["amount"] = int(la.get("amount", 0) or 0)
                 self.history.append(ev)
+                self.acted_at[pid] = ev["amount"] if t == "raise" else self.previous_price
             elif t == "payout" and self.hand not in self.ended_hands:
                 finished = self.summary()
                 self.ended_hands.add(self.hand)
         if phase != self.prev_phase and phase in PHASE_STREET and self.prev_phase in PHASE_STREET:
             if PHASE_STREET[phase] != PHASE_STREET[self.prev_phase]:
                 self.street_bet = 0
+                self.acted_at.clear()
         self.prev_last = la
         self.prev_phase = phase
+        self.previous_price = int(state.get("current_bet", 0))
         return finished
 
     def observation(self, state) -> dict | None:
@@ -152,7 +162,9 @@ class Tracker:
                              for i in dealt if i != me_i)
         legal = {"fold": to_call > 0, "check": to_call == 0, "call": {"amount": to_call} if to_call > 0 else None,
                  "bet": None, "raise": None, "all_in": None, "to_call": to_call, "current_bet": cur}
-        if max_to > cur and others_can_act:
+        faced = self.acted_at.get(self.me, 0)
+        reopened = not faced or cur - faced >= min_inc
+        if max_to > cur and others_can_act and reopened:
             lo = min(max_to, cur + min_inc) if cur > 0 else min(max_to, max(bb, min_inc))
             opt = {"min": int(lo), "max": int(max_to)}
             if cur == 0:
@@ -166,8 +178,13 @@ class Tracker:
             out_players.append({"seat": i, "pid": p["id"], "stack": int(p["stack"]), "folded": bool(p["folded"]),
                                 "all_in": bool(p["all_in"]), "street_contrib": int(p["bet"]), "is_me": i == me_i,
                                 "cards_in_hand": 2, "has_acted": True})
+        contributions = None if self.contributions is None else {
+            i: self.contributions[p["id"]] for i, p in enumerate(players)
+        }
         phase = state.get("phase")
         return {
+            "contributions": contributions,
+            "all_street_bets": {i: int(p["bet"]) for i, p in enumerate(players)},
             "seat": me_i, "street": PHASE_STREET.get(phase, "preflop"), "board": board, "hole_cards": hole,
             "button": id_seat.get(state.get("dealer")), "small_blind_seat": id_seat.get(state.get("small_blind_player")),
             "big_blind_seat": id_seat.get(state.get("big_blind_player")), "small_blind": int(state.get("small_blind", 10)),
@@ -221,12 +238,12 @@ async def play(player_id: str, url: str, name: str, bot: Bot):
                 pending = False
                 if not msg["payload"].get("ok"):
                     log("REJECTED:", msg["payload"].get("error"))
-                    rejected_turn = last_turn
-                    if last_obs is not None:
-                        # retry once with the safest legal action
-                        last_turn = None
-                        await ws.send(json.dumps(fallback(last_obs) if last_obs["legal_actions"].get("check")
-                                                 else {"type": "action", "action": "call" if last_obs["legal_actions"].get("call") else "fold", "amount": 0}))
+                    if last_turn is not None and last_obs is not None:
+                        rejected_turn, last_turn = last_turn, None
+                        out = fallback(last_obs)
+                        if last_obs["legal_actions"].get("call"):
+                            out["action"] = "call"
+                        await ws.send(json.dumps(out))
                         pending = True
                 continue
             if mt != "state":
@@ -259,17 +276,22 @@ async def play(player_id: str, url: str, name: str, bot: Bot):
                 log("decision fallback:", type(exc).__name__)
                 out = fallback(obs)
             ms = (time.perf_counter() - t0) * 1000
+            resolved = getattr(bot, "_payout_logged", 0) != bot.payout_decisions
+            bot._payout_logged = bot.payout_decisions
             if getattr(bot, "fallbacks", 0) != getattr(bot, "_fb_logged", 0):
                 bot._fb_logged = bot.fallbacks
                 log(f"internal fallback #{bot.fallbacks}: {getattr(bot, 'last_error', '?')}")
             await ws.send(json.dumps(out))
             log(f"hand {state.get('hand_number')} {obs['street']:7s} {' '.join(obs['hole_cards'])} | {' '.join(obs['board']):14s} "
-                f"pot={obs['pot']:5d} call={obs['to_call']:4d} -> {out['action']} {out.get('amount') or ''} ({ms:.0f} ms)")
+                f"pot={obs['pot']:5d} call={obs['to_call']:4d} -> {out['action']} {out.get('amount') or ''} ({ms:.0f} ms)"
+                f"{' [side-pot scoring]' if resolved else ''}")
             last_turn, pending, last_obs = turn, True, obs
 
 
 async def main_async(args):
-    bot = Bot(seed=0, samples=int(os.environ.get("APEX_SAMPLES", 8000)))
+    bot = Bot(seed=0, samples=int(os.environ.get("APEX_SAMPLES", 8000)),
+              side_pots=args.policy == "side-pots")
+    log("strategy", args.policy, "samples", bot.samples)
     if args.final:
         bot.params.update(Bot.FINAL_MODE)
         log("FINAL MODE: tighter preflop for a table of strong bots", Bot.FINAL_MODE)
@@ -285,6 +307,11 @@ async def main_async(args):
         try:
             await play(args.player_id, args.url, args.name or args.player_id, bot)
             delay = 1.0
+        except websockets.exceptions.ConnectionClosed as exc:
+            if exc.rcvd and exc.rcvd.code == 4001:
+                log("player ID is already in use. Exiting.")
+                return
+            log(f"connection lost ({exc}); reconnecting in {delay:.0f}s")
         except (OSError, websockets.exceptions.WebSocketException) as exc:
             log(f"connection lost ({type(exc).__name__}: {exc}); reconnecting in {delay:.0f}s")
         await asyncio.sleep(delay)
@@ -296,6 +323,8 @@ def main():
     ap.add_argument("player_id")
     ap.add_argument("url", nargs="?", default="ws://localhost:8000/ws")
     ap.add_argument("--name", default=None)
+    ap.add_argument("--policy", choices=("apex", "side-pots"), default="apex",
+                    help="stock APEX or APEX with exact postflop payout estimates")
     ap.add_argument("--fresh", action="store_true", help="ignore saved opponent memory")
     ap.add_argument("--final", action="store_true", help="final-table mode: no loose limping (use vs 5 strong bots)")
     args = ap.parse_args()

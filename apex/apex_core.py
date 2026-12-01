@@ -212,6 +212,18 @@ _RNG = np.random.default_rng()
 def equity(hero: list[int], board: list[int], ranges: list[np.ndarray], n: int = 2000,
            rng: np.random.Generator | None = None) -> float:
     """Hero's pot share vs opponents drawn jointly from weighted ranges."""
+    hero_s, opp_scores = showdown_scores(hero, board, ranges, n, rng)
+    if not opp_scores:
+        return 1.0
+    best_opp = np.maximum.reduce(opp_scores)
+    ties = np.sum(np.array(opp_scores) == hero_s, axis=0)
+    share = np.where(hero_s > best_opp, 1.0,
+                     np.where(hero_s == best_opp, 1.0 / (1.0 + ties), 0.0))
+    return float(share.mean())
+
+
+def showdown_scores(hero, board, ranges, n, rng=None, *, strict=False):
+    """Return aligned ranks for hero and opponents on the same simulated boards."""
     rng = rng or _RNG
     known = list(hero) + list(board)
     dead = dead_mask(known)
@@ -235,6 +247,8 @@ def equity(hero: list[int], board: list[int], ranges: list[np.ndarray], n: int =
         opp_cards.append(cc)
     need = 5 - len(board)
     if valid.sum() < 50:
+        if strict:
+            return None
         valid[:] = True
     rows_n = int(valid.sum())
     used = used_mask[valid]
@@ -246,18 +260,7 @@ def equity(hero: list[int], board: list[int], ranges: list[np.ndarray], n: int =
     else:
         boards = np.tile(np.array(board, dtype=np.int64), (rows_n, 1))
     hero_s = evaluate(np.concatenate([np.tile(np.array(hero, dtype=np.int64), (rows_n, 1)), boards], axis=1))
-    best_opp = None
-    opp_scores = []
-    for cc in opp_cards:
-        s = evaluate(np.concatenate([cc[valid], boards], axis=1))
-        opp_scores.append(s)
-        best_opp = s if best_opp is None else np.maximum(best_opp, s)
-    if best_opp is None:
-        return 1.0
-    win = hero_s > best_opp
-    tie = hero_s == best_opp
-    ties = np.zeros(rows_n)
-    for s in opp_scores:
-        ties += (s == hero_s)
-    share = np.where(win, 1.0, np.where(tie, 1.0 / (1.0 + ties), 0.0))
-    return float(share.mean())
+    opponent_scores = [
+        evaluate(np.concatenate([cards[valid], boards], axis=1)) for cards in opp_cards
+    ]
+    return hero_s, opponent_scores
