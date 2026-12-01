@@ -1,0 +1,14 @@
+APEX poker bot - how to run
+
+1. Install (once):
+     pip install numpy websockets
+
+2. Run one seat (from inside this folder):
+     python client.py YOUR_PLAYER_ID ws://SERVER_ADDRESS:8000/ws --name "APEX"
+
+   - YOUR_PLAYER_ID = the id/name the organizer gave your group
+   - SERVER_ADDRESS = the server's address (same one you use for the other bot)
+   - Add --fresh to ignore saved notes on opponents.
+
+3. Leave the terminal open. It reconnects by itself if the connection drops.
+   It saves opponent notes to apex_memory.json after every hand.
